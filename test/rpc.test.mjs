@@ -4,7 +4,8 @@ import vm from 'node:vm';
 import { build } from 'esbuild';
 import { fileURLToPath } from 'node:url';
 
-test('网页 App View 动作、内容标签和文件回调独立，本地注册保持原样', async () => {
+// 使用独立的 VM 和原型，避免一次接入留下的监听或包装影响下一次测试。
+async function createRpcFixture() {
   const sessions = [],
     calls = [],
     messages = [],
@@ -101,7 +102,48 @@ test('网页 App View 动作、内容标签和文件回调独立，本地注册�
     format: 'iife',
     globalName: 'OpenCodexRpc'
   });
-  vm.runInContext(outputFiles[0].text + `;OpenCodexRpc.mountRpc(objects,'fixture')`, context);
+  vm.runInContext(outputFiles[0].text, context);
+  const mount = () => context.OpenCodexRpc.mountRpc(objects, 'fixture');
+  return { mount, context, core, objects, listeners, window, sessions, calls, messages,
+    nativeServices, NativeNotifications, originalNotification };
+}
+
+test('RPC 首次发现与重连均不触发无关对象的 entry getter', async () => {
+  const { mount, context, objects, listeners } = await createRpcFixture();
+  let reads = 0;
+  // 模拟桌面端扫描顺序变化：原型或实例的 getter 可能先于真正的主引用出现。
+  const unrelated = {
+    get entry() {
+      reads++;
+      return this.read();
+    }
+  };
+  objects.unshift(unrelated, Object.create(unrelated));
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      assert.equal(mount().attached, true);
+      assert.equal(reads, 0);
+      assert.equal(listeners.size, 1);
+    } finally {
+      context.__ocRpc?.dispose();
+    }
+    assert.equal(listeners.size, 0);
+  }
+});
+
+test('RPC 主引用未就绪时不误选缺少 entry 的对象', async () => {
+  const { mount, core, listeners, context } = await createRpcFixture();
+  // Stub 原型有 dup 却没有 entry，不能把两个 undefined 当作同一个主引用。
+  core.imports = [];
+  assert.throws(mount, /本机 RPC 主引用不可用/);
+  assert.equal(listeners.size, 0);
+  assert.equal(context.__ocRpc, undefined);
+});
+
+test('网页 App View 动作、内容标签和文件回调独立，本地注册保持原样', async () => {
+  const { mount, context, core, listeners, window, sessions, calls, messages,
+    nativeServices, NativeNotifications, originalNotification } = await createRpcFixture();
+  mount();
   const send = (action, client, ports = []) =>
     listeners.get('message')({
       source: window,
